@@ -1,0 +1,41 @@
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+
+	"github.com/mark3labs/mcp-go/server"
+)
+
+func main() {
+	// 1. Initialize MCP Server
+	s := server.NewMCPServer(
+		"{{.ServerName}}",
+		"{{.ServerVersion}}",
+		server.WithLogging(),
+	)
+
+	// 2. Initialize Database if configured
+	{{if .HasDatabase}}
+	db, err := initDB("{{.DatabaseDSN}}")
+	if err != nil {
+		log.Fatalf("Failed to initialize database: %v", err)
+	}
+	defer db.Close()
+	
+	// Register DB query tools
+	registerDBTools(s, db)
+	{{end}}
+
+	// 3. Register Swagger API tools
+	{{if .HasAPIs}}
+	registerAPITools(s)
+	{{end}}
+
+	// 4. Start MCP Server using the standard Stdio transport
+	fmt.Fprintln(os.Stderr, "Starting MCP server on stdio...")
+	if err := server.ServeStdio(s); err != nil {
+		log.Fatalf("Server error: %v", err)
+	}
+}

@@ -1,0 +1,149 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+)
+
+// Prevent unused import errors
+var _ = bytes.MinRead
+var _ = json.Marshal
+var _ = strings.Replace
+
+var httpClient = &http.Client{
+	Timeout: 30 * time.Second,
+}
+
+func registerAPITools(s *server.MCPServer) {
+	{{range .APIs}}
+	{{range .Tools}}
+	// Tool: {{.ToolName}}
+	{{.ToolName}}Tool := mcp.NewTool("{{.ToolName}}",
+		mcp.WithDescription("{{.Description}}"),
+		{{range .Params}}
+		mcp.With{{.TypeMethod}}("{{.Name}}", {{if .Required}}mcp.Required(), {{end}}mcp.Description("{{.Description}}")),
+		{{end}}
+	)
+	s.AddTool({{.ToolName}}Tool, handleAPI_{{.ToolName}}())
+	{{end}}
+	{{end}}
+}
+
+{{range .APIs}}
+{{range .Tools}}
+func handleAPI_{{.ToolName}}() server.ToolHandlerFunc {
+	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, _ := request.Params.Arguments.(map[string]interface{})
+		_ = args
+
+		// Base URL
+		baseURL := "{{.BaseURL}}"
+		pathPattern := "{{.Path}}"
+		method := "{{.Method}}"
+
+		// 1. Resolve path parameters
+		{{range .PathParams}}
+		if val, ok := args["{{.Name}}"]; ok {
+			strVal := fmt.Sprintf("%v", val)
+			pathPattern = strings.Replace(pathPattern, "{{"{"}}{{.Name}}{{"}"}}", url.PathEscape(strVal), -1)
+		} else {
+			return mcp.NewToolResultError(fmt.Sprintf("missing path parameter: %s", "{{.Name}}")), nil
+		}
+		{{end}}
+
+		reqURL, err := url.Parse(baseURL + pathPattern)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to parse URL: %v", err)), nil
+		}
+
+		// 2. Resolve query parameters
+		queryParams := reqURL.Query()
+		{{range .QueryParams}}
+		if val, ok := args["{{.Name}}"]; ok {
+			{{if eq .Type "array"}}
+			if slice, ok := val.([]interface{}); ok {
+				for _, item := range slice {
+					queryParams.Add("{{.Name}}", fmt.Sprintf("%v", item))
+				}
+			} else {
+				queryParams.Add("{{.Name}}", fmt.Sprintf("%v", val))
+			}
+			{{else}}
+			queryParams.Add("{{.Name}}", fmt.Sprintf("%v", val))
+			{{end}}
+		} else {
+			{{if .Required}}
+			return mcp.NewToolResultError(fmt.Sprintf("missing required query parameter: %s", "{{.Name}}")), nil
+			{{end}}
+		}
+		{{end}}
+		reqURL.RawQuery = queryParams.Encode()
+
+		// 3. Resolve request body
+		var bodyReader io.Reader
+		{{if .HasBody}}
+		bodyMap := make(map[string]interface{})
+		{{range .BodyParams}}
+		if val, ok := args["{{.Name}}"]; ok {
+			bodyMap["{{.Name}}"] = val
+		} else if {{.Required}} {
+			return mcp.NewToolResultError(fmt.Sprintf("missing required body parameter: %s", "{{.Name}}")), nil
+		}
+		{{end}}
+
+		// If the entire body can be sent, or single parameters
+		if len(bodyMap) > 0 {
+			jsonBytes, err := json.Marshal(bodyMap)
+			if err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("failed to marshal request body: %v", err)), nil
+			}
+			bodyReader = bytes.NewReader(jsonBytes)
+		}
+		{{end}}
+
+		// Create request
+		req, err := http.NewRequestWithContext(ctx, method, reqURL.String(), bodyReader)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to create HTTP request: %v", err)), nil
+		}
+
+		// Set content type if body is present
+		if bodyReader != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+
+		fmt.Fprintf(os.Stderr, "Calling API: %s %s\n", method, reqURL.String())
+
+		// Execute request
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("API request failed: %v", err)), nil
+		}
+		defer resp.Body.Close()
+
+		respBytes, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to read API response: %v", err)), nil
+		}
+
+		respText := string(respBytes)
+		if resp.StatusCode >= 400 {
+			return mcp.NewToolResultError(fmt.Sprintf("API returned status %d: %s", resp.StatusCode, respText)), nil
+		}
+
+		return mcp.NewToolResultText(respText), nil
+	}
+}
+{{end}}
+{{end}}

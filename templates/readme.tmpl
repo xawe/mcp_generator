@@ -1,0 +1,61 @@
+# {{.ServerName}} (MCP Server)
+
+This is an MCP Server generated automatically from the `mcp_generator` tool. It exposes database queries and external APIs as tools for LLMs.
+
+## Features
+
+- **Database Tools**: Automatically runs custom, parameterized SQL queries on MySQL.
+- **API Tools**: Automatically targets external REST services using client wrappers built from OpenAPI/Swagger definitions.
+
+## How to Build, Test and Run
+
+1. Make sure you have Go installed (1.23+).
+2. Inside this directory, download the dependencies:
+   `go mod tidy`
+3. Run the generated unit tests:
+   `go test -v ./...`
+4. Build the server executable:
+   `go build -o {{.ServerName}}`
+5. To run the server (which uses stdio for communications):
+   `./{{.ServerName}}`
+
+## Integration with Claude Desktop
+
+To configure this server in Claude Desktop, add the following to your `claude_desktop_config.json` configuration file:
+
+### macOS/Linux
+```json
+{
+  "mcpServers": {
+    "{{.ServerName}}": {
+      "command": "/absolute/path/to/{{.ServerName}}",
+      "args": []
+    }
+  }
+}
+```
+
+---
+
+## Architectural Guidelines: Exposing Data via MCP
+
+When exposing data or endpoints to LLMs, it is important to choose the right format under the Model Context Protocol.
+
+### 1. Tools (Ferramentas)
+**When to use**: 
+- When the operation accepts dynamic parameters (e.g. searching a user by username, fetching a specific page, running a query with a where clause).
+- When the operation performs an action or side-effect (e.g. updating database records, sending POST/PUT HTTP requests).
+- **In this server**: All SQL queries with placeholders and all OpenAPI client methods are generated as **Tools**.
+
+### 2. Resources (Recursos)
+**When to use**:
+- When the data is static or can be referenced by a URI (e.g. exposing database schemas, files, documentation).
+- When you want the LLM to pull the information as raw background context instead of treating it as an active capability.
+- **Tip**: You can extend this generated server by adding static resources in `main.go` using:
+  ```go
+  s.AddResource(mcp.NewResource("resource-name", "resource://uri", ...))
+  ```
+
+### 3. Prompts
+**When to use**:
+- To provide pre-defined instructions, templates, or workflows to the LLM (e.g. "Generate a bug report for this database error").

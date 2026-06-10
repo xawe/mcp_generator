@@ -92,3 +92,28 @@ Uma vez que o servidor MCP tenha sido gerado com sucesso no diretório de saída
    ```bash
    go run .
    ```
+
+---
+
+## 🧪 Testes Unitários
+
+Para garantir a estabilidade do gerador de código e dos importadores de especificações OpenAPI, o projeto conta com uma suíte de testes unitários integrada.
+
+Para executar os testes e verificar a cobertura de código:
+
+```bash
+go test -v -cover ./...
+```
+
+---
+
+## 🎨 Customização e Extensão (Templates)
+
+Todo o código-fonte gerado pelo servidor MCP é estruturado a partir de templates Go (`text/template`) localizados no diretório [templates/](file:///home/xawe/projetos/go/mcp_generator/templates).
+
+Esses arquivos são embutidos diretamente no executável final do gerador em tempo de compilação através do mecanismo `//go:embed` no arquivo [templates.go](file:///home/xawe/projetos/go/mcp_generator/templates.go).
+
+### Como estender a geração de código:
+1. **Edite os templates existentes** em [templates/](file:///home/xawe/projetos/go/mcp_generator/templates) (ex: ajustar a inicialização do servidor em `main.tmpl`, adicionar dependências em `go_mod.tmpl` ou alterar wrappers HTTP em `api.tmpl`).
+2. **Recompile ou execute o gerador:** O Go lerá automaticamente os novos conteúdos dos templates físicos em disco.
+3. **Novos arquivos:** Caso precise que o gerador crie novos arquivos no servidor de saída, adicione o arquivo `.tmpl` na pasta `templates/`, declare a variável no [templates.go](file:///home/xawe/projetos/go/mcp_generator/templates.go) e registre a renderização no [generator.go](file:///home/xawe/projetos/go/mcp_generator/generator.go).

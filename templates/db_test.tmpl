@@ -1,0 +1,32 @@
+package main
+
+import (
+	"testing"
+
+	"github.com/mark3labs/mcp-go/server"
+)
+
+func TestRegisterDBTools(t *testing.T) {
+	s := server.NewMCPServer("test-db-server", "1.0.0")
+	// registerDBTools should not panic when registering handlers.
+	registerDBTools(s, nil)
+
+	// Verify that the tools are registered in the server
+	tools := s.ListTools()
+	
+	expectedTools := map[string]bool{
+		{{range .Queries}}
+		"{{.Name}}": true,
+		{{end}}
+	}
+
+	if len(tools) != len(expectedTools) {
+		t.Errorf("expected %d tools registered, got %d", len(expectedTools), len(tools))
+	}
+
+	for _, tool := range tools {
+		if !expectedTools[tool.Tool.Name] {
+			t.Errorf("unexpected tool registered: %s", tool.Tool.Name)
+		}
+	}
+}

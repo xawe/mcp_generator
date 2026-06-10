@@ -104,14 +104,20 @@ func (g *Generator) Generate() error {
 		filesToGenerate = append(filesToGenerate, struct {
 			filename string
 			tmpl     string
-		}{"db.go", dbTemplate})
+		}{"db.go", dbTemplate}, struct {
+			filename string
+			tmpl     string
+		}{"db_test.go", dbTestTemplate})
 	}
 
 	if templateData.HasAPIs {
 		filesToGenerate = append(filesToGenerate, struct {
 			filename string
 			tmpl     string
-		}{"api.go", apiTemplate})
+		}{"api.go", apiTemplate}, struct {
+			filename string
+			tmpl     string
+		}{"api_test.go", apiTestTemplate})
 	}
 
 	for _, file := range filesToGenerate {
