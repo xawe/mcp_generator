@@ -1,0 +1,8 @@
+# Binaries and build outputs
+test-server
+test-output/
+
+# OS/IDE metadata
+.vscode/
+.idea/
+.DS_Store
