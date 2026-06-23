@@ -5,7 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"os"
+	"log/slog"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -17,7 +18,15 @@ func initDB(dsn string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	
+	// Configurações recomendadas para ambiente de produção
+	db.SetMaxOpenConns(25)                 // Limite máximo de conexões abertas simultâneas
+	db.SetMaxIdleConns(25)                 // Limite máximo de conexões ociosas mantidas no pool
+	db.SetConnMaxLifetime(5 * time.Minute) // Tempo de vida útil máximo de uma conexão
+	db.SetConnMaxIdleTime(3 * time.Minute) // Tempo máximo que uma conexão pode ficar ociosa
+	
 	if err := db.Ping(); err != nil {
+		db.Close()
 		return nil, err
 	}
 	return db, nil
@@ -26,10 +35,10 @@ func initDB(dsn string) (*sql.DB, error) {
 func registerDBTools(s *server.MCPServer, db *sql.DB) {
 	{{range .Queries}}
 	// Tool: {{.Name}}
-	{{.Name}}Tool := mcp.NewTool("{{.Name}}",
-		mcp.WithDescription("{{.Description}}"),
+	{{.Name}}Tool := mcp.NewTool({{.Name | quote}},
+		mcp.WithDescription({{.Description | quote}}),
 		{{range .Params}}
-		mcp.With{{.TypeMethod}}("{{.Name}}", {{if .Required}}mcp.Required(), {{end}}mcp.Description("{{.Description}}")),
+		mcp.With{{.TypeMethod}}({{.Name | quote}}, {{if .Required}}mcp.Required(), {{end}}mcp.Description({{.Description | quote}})),
 		{{end}}
 	)
 	s.AddTool({{.Name}}Tool, handleDB_{{.Name}}(db))
@@ -76,6 +85,10 @@ func executeQueryToJSON(db *sql.DB, query string, args ...interface{}) (string, 
 		tableData = append(tableData, entry)
 	}
 
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+
 	jsonData, err := json.MarshalIndent(tableData, "", "  ")
 	if err != nil {
 		return "", err
@@ -91,32 +104,40 @@ func handleDB_{{.Name}}(db *sql.DB) server.ToolHandlerFunc {
 		// Parse and prepare SQL arguments in order
 		sqlArgs := []interface{}{}
 		{{range $idx, $param := .Params}}
-		var arg_{{$param.Name}} interface{}
-		if val, ok := args["{{$param.Name}}"]; ok {
+		var paramVal_{{$idx}} interface{}
+		if val, ok := args[{{$param.Name | quote}}]; ok {
 			{{if eq $param.Type "integer"}}
 			// Convert to int64 or float64 depending on how JSON unmarshals numbers
 			if num, ok := val.(float64); ok {
-				arg_{{$param.Name}} = int64(num)
+				paramVal_{{$idx}} = int64(num)
 			} else {
-				arg_{{$param.Name}} = val
+				paramVal_{{$idx}} = val
 			}
 			{{else if eq $param.Type "boolean"}}
-			arg_{{$param.Name}} = val
+			paramVal_{{$idx}} = val
 			{{else}}
-			arg_{{$param.Name}} = fmt.Sprintf("%v", val)
+			if val == nil {
+				paramVal_{{$idx}} = nil
+			} else {
+				paramVal_{{$idx}} = fmt.Sprintf("%v", val)
+			}
 			{{end}}
 		} else {
 			{{if $param.Required}}
-			return mcp.NewToolResultError(fmt.Sprintf("missing required argument: %s", "{{$param.Name}}")), nil
+			return mcp.NewToolResultError(fmt.Sprintf("missing required argument: %s", {{$param.Name | quote}})), nil
 			{{else}}
-			arg_{{$param.Name}} = nil
+			paramVal_{{$idx}} = nil
 			{{end}}
 		}
-		sqlArgs = append(sqlArgs, arg_{{$param.Name}})
+		sqlArgs = append(sqlArgs, paramVal_{{$idx}})
 		{{end}}
 
-		sqlQuery := "{{.SQL}}"
-		fmt.Fprintf(os.Stderr, "Executing SQL query for tool {{.Name}}: %s with args %v\n", sqlQuery, sqlArgs)
+		sqlQuery := {{.SQL | quote}}
+		slog.Info("Executing SQL query for database tool", 
+			"tool", {{.Name | quote}}, 
+			"query", sqlQuery, 
+			"args", fmt.Sprintf("%v", sqlArgs),
+		)
 
 		jsonResult, err := executeQueryToJSON(db, sqlQuery, sqlArgs...)
 		if err != nil {

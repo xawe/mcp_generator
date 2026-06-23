@@ -1,9 +1,11 @@
-package main
+package importer
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -12,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"mcp_generator/pkg/config"
 
 	"gopkg.in/yaml.v3"
 )
@@ -22,15 +26,46 @@ type Endpoint struct {
 	Description string
 }
 
+type Importer struct {
+	In     io.Reader
+	Out    io.Writer
+	Logger *slog.Logger
+}
+
+func NewImporter(in io.Reader, out io.Writer) *Importer {
+	return &Importer{
+		In:     in,
+		Out:    out,
+		Logger: slog.Default(),
+	}
+}
+
 func isURL(s string) bool {
 	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
 }
 
+var defaultHTTPClient = &http.Client{
+	Timeout: 10 * time.Second,
+}
+
 func fetchURL(urlStr string) ([]byte, error) {
-	client := &http.Client{
-		Timeout: 10 * time.Second,
+	resp, err := defaultHTTPClient.Get(urlStr)
+	if err != nil {
+		return nil, err
 	}
-	resp, err := client.Get(urlStr)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("http error status: %d", resp.StatusCode)
+	}
+	return io.ReadAll(resp.Body)
+}
+
+func fetchURLWithContext(ctx context.Context, urlStr string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := defaultHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -62,14 +97,39 @@ func probeSwaggerURL(baseURL string) ([]byte, string, error) {
 		base + "/api-docs",
 	}
 
-	for _, urlStr := range candidates {
-		bytes, err := fetchURL(urlStr)
-		if err == nil {
-			return bytes, urlStr, nil
-		}
+	type result struct {
+		bytes []byte
+		url   string
+		err   error
 	}
 
-	// Try fetching base URL itself
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	resChan := make(chan result, len(candidates))
+
+	for _, urlStr := range candidates {
+		go func(u string) {
+			bytes, err := fetchURLWithContext(ctx, u)
+			resChan <- result{bytes: bytes, url: u, err: err}
+		}(urlStr)
+	}
+
+	var firstErr error
+	failedCount := 0
+	for i := 0; i < len(candidates); i++ {
+		res := <-resChan
+		if res.err == nil {
+			cancel() // Cancel other ongoing fetches
+			return res.bytes, res.url, nil
+		}
+		if firstErr == nil {
+			firstErr = res.err
+		}
+		failedCount++
+	}
+
+	// Fallback to fetch base URL itself
 	bytes, err := fetchURL(baseURL)
 	if err == nil {
 		var doc map[string]interface{}
@@ -80,12 +140,12 @@ func probeSwaggerURL(baseURL string) ([]byte, string, error) {
 		}
 	}
 
-	return nil, "", fmt.Errorf("could not find a valid Swagger/OpenAPI specification at %s", baseURL)
+	return nil, "", fmt.Errorf("could not find a valid Swagger/OpenAPI specification at %s (first candidate error: %v)", baseURL, firstErr)
 }
 
-func resolveSwaggerSpec(target string) ([]byte, string, error) {
+func (imp *Importer) resolveSwaggerSpec(target string) ([]byte, string, error) {
 	if isURL(target) {
-		fmt.Printf("Resolving and downloading Swagger specification from: %s...\n", target)
+		imp.Logger.Info("Resolving and downloading Swagger specification", "target", target)
 		bytes, resolvedURL, err := probeSwaggerURL(target)
 		if err != nil {
 			return nil, "", err
@@ -93,7 +153,7 @@ func resolveSwaggerSpec(target string) ([]byte, string, error) {
 		return bytes, resolvedURL, nil
 	}
 
-	fmt.Printf("Reading local Swagger specification from: %s...\n", target)
+	imp.Logger.Info("Reading local Swagger specification", "path", target)
 	bytes, err := os.ReadFile(target)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to read local file: %w", err)
@@ -217,14 +277,14 @@ func parseSelection(input string, max int) ([]int, error) {
 	return res, nil
 }
 
-func updateYAMLConfig(configPath string, apiName string, swaggerURL string, selectedEndpoints []Endpoint) error {
-	var config Config
+func (imp *Importer) updateYAMLConfig(configPath string, apiName string, swaggerURL string, selectedEndpoints []Endpoint) error {
+	var cfg config.Config
 	if _, err := os.Stat(configPath); err == nil {
 		configBytes, err := os.ReadFile(configPath)
 		if err != nil {
 			return fmt.Errorf("failed to read config file: %w", err)
 		}
-		if err := yaml.Unmarshal(configBytes, &config); err != nil {
+		if err := yaml.Unmarshal(configBytes, &cfg); err != nil {
 			return fmt.Errorf("failed to parse existing config: %w", err)
 		}
 	} else if !os.IsNotExist(err) {
@@ -236,14 +296,14 @@ func updateYAMLConfig(configPath string, apiName string, swaggerURL string, sele
 		includePaths[ep.Path] = append(includePaths[ep.Path], strings.ToLower(ep.Method))
 	}
 
-	newAPI := APIConfig{
+	newAPI := config.APIConfig{
 		Name:         apiName,
 		SwaggerURL:   swaggerURL,
 		IncludePaths: includePaths,
 	}
 
 	foundIndex := -1
-	for i, api := range config.APIs {
+	for i, api := range cfg.APIs {
 		if api.Name == apiName || api.SwaggerURL == swaggerURL {
 			foundIndex = i
 			break
@@ -251,27 +311,52 @@ func updateYAMLConfig(configPath string, apiName string, swaggerURL string, sele
 	}
 
 	if foundIndex >= 0 {
-		config.APIs[foundIndex] = newAPI
-		fmt.Printf("Updating existing API configuration for '%s'...\n", apiName)
+		cfg.APIs[foundIndex] = newAPI
+		imp.Logger.Info("Updating existing API configuration", "apiName", apiName)
 	} else {
-		config.APIs = append(config.APIs, newAPI)
-		fmt.Printf("Adding new API '%s' to configuration...\n", apiName)
+		cfg.APIs = append(cfg.APIs, newAPI)
+		imp.Logger.Info("Adding new API to configuration", "apiName", apiName)
 	}
 
-	updatedBytes, err := yaml.Marshal(&config)
+	updatedBytes, err := yaml.Marshal(&cfg)
 	if err != nil {
 		return fmt.Errorf("failed to marshal updated config: %w", err)
 	}
 
-	if err := os.WriteFile(configPath, updatedBytes, 0644); err != nil {
-		return fmt.Errorf("failed to write updated config file: %w", err)
+	// Write atomically using a temp file
+	dir := filepath.Dir(configPath)
+	if dir == "" {
+		dir = "."
+	}
+	tmpFile, err := os.CreateTemp(dir, "config-*.yaml")
+	if err != nil {
+		return fmt.Errorf("failed to create temp config file: %w", err)
+	}
+	tmpName := tmpFile.Name()
+	defer func() {
+		if tmpFile != nil {
+			tmpFile.Close()
+		}
+		os.Remove(tmpName)
+	}()
+
+	if _, err := tmpFile.Write(updatedBytes); err != nil {
+		return fmt.Errorf("failed to write to temp config file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("failed to close temp config file: %w", err)
+	}
+	tmpFile = nil
+
+	if err := os.Rename(tmpName, configPath); err != nil {
+		return fmt.Errorf("failed to rename temp config file to final path: %w", err)
 	}
 
 	return nil
 }
 
-func RunSwaggerImporter(configPath, target string) error {
-	specBytes, resolvedURL, err := resolveSwaggerSpec(target)
+func (imp *Importer) RunSwaggerImporter(configPath, target string) error {
+	specBytes, resolvedURL, err := imp.resolveSwaggerSpec(target)
 	if err != nil {
 		return err
 	}
@@ -285,20 +370,20 @@ func RunSwaggerImporter(configPath, target string) error {
 		return fmt.Errorf("no endpoints found in the specification")
 	}
 
-	fmt.Println("\nAvailable endpoints:")
+	fmt.Fprintln(imp.Out, "\nAvailable endpoints:")
 	for i, ep := range endpoints {
 		desc := ""
 		if ep.Description != "" {
 			desc = " - " + ep.Description
 		}
-		fmt.Printf("  [%d] %-6s %s%s\n", i+1, ep.Method, ep.Path, desc)
+		fmt.Fprintf(imp.Out, "  [%d] %-6s %s%s\n", i+1, ep.Method, ep.Path, desc)
 	}
 
-	reader := bufio.NewReader(os.Stdin)
+	reader := bufio.NewReader(imp.In)
 
 	var selectedIndices []int
 	for {
-		fmt.Printf("\nSelect endpoints to import (e.g. 'all', 'none', '1,3-5,7'): ")
+		fmt.Fprintf(imp.Out, "\nSelect endpoints to import (e.g. 'all', 'none', '1,3-5,7'): ")
 		input, err := reader.ReadString('\n')
 		if err != nil {
 			return fmt.Errorf("failed to read selection: %w", err)
@@ -307,7 +392,7 @@ func RunSwaggerImporter(configPath, target string) error {
 
 		indices, err := parseSelection(input, len(endpoints))
 		if err != nil {
-			fmt.Printf("Invalid input: %v. Please try again.\n", err)
+			fmt.Fprintf(imp.Out, "Invalid input: %v. Please try again.\n", err)
 			continue
 		}
 		selectedIndices = indices
@@ -315,7 +400,7 @@ func RunSwaggerImporter(configPath, target string) error {
 	}
 
 	if len(selectedIndices) == 0 {
-		fmt.Println("No endpoints selected. Aborting import.")
+		fmt.Fprintln(imp.Out, "No endpoints selected. Aborting import.")
 		return nil
 	}
 
@@ -349,11 +434,11 @@ func RunSwaggerImporter(configPath, target string) error {
 		ext := filepath.Ext(base)
 		defaultName = strings.TrimSuffix(base, ext)
 	}
-	defaultName = cleanToolName(defaultName)
+	defaultName = config.CleanToolName(defaultName)
 
 	var apiName string
 	for {
-		fmt.Printf("Enter a name for this API [%s]: ", defaultName)
+		fmt.Fprintf(imp.Out, "Enter a name for this API [%s]: ", defaultName)
 		input, err := reader.ReadString('\n')
 		if err != nil {
 			return fmt.Errorf("failed to read API name: %w", err)
@@ -361,22 +446,21 @@ func RunSwaggerImporter(configPath, target string) error {
 		input = strings.TrimSpace(input)
 		if input == "" {
 			apiName = defaultName
-			break
+		} else {
+			apiName = config.CleanToolName(input)
 		}
-		cleaned := cleanToolName(input)
-		if cleaned == "" {
-			fmt.Println("Invalid name. Must contain only letters, numbers, and underscores. Please try again.")
+		if apiName == "" {
+			fmt.Fprintln(imp.Out, "Invalid name. Name cannot be empty and must contain only letters, numbers, and underscores. Please try again.")
 			continue
 		}
-		apiName = cleaned
 		break
 	}
 
-	err = updateYAMLConfig(configPath, apiName, resolvedURL, selectedEndpoints)
+	err = imp.updateYAMLConfig(configPath, apiName, resolvedURL, selectedEndpoints)
 	if err != nil {
 		return err
 	}
 
-	fmt.Printf("\nSuccessfully imported %d endpoints into '%s' in %s!\n", len(selectedEndpoints), apiName, configPath)
+	fmt.Fprintf(imp.Out, "\nSuccessfully imported %d endpoints into '%s' in %s!\n", len(selectedEndpoints), apiName, configPath)
 	return nil
 }

@@ -1,4 +1,4 @@
-package main
+package generator
 
 import (
 	"fmt"
@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"mcp_generator/pkg/config"
 )
 
 func TestMapSwaggerTypeToGo(t *testing.T) {
@@ -65,12 +67,13 @@ func TestCleanToolName(t *testing.T) {
 		{"123hello", "_123hello"},
 		{"hello_world_123", "hello_world_123"},
 		{"hello@#$world", "helloworld"},
+		{"@123", "_123"},
 	}
 
 	for _, tc := range tests {
-		result := cleanToolName(tc.input)
+		result := config.CleanToolName(tc.input)
 		if result != tc.expected {
-			t.Errorf("cleanToolName(%q) = %q; want %q", tc.input, result, tc.expected)
+			t.Errorf("config.CleanToolName(%q) = %q; want %q", tc.input, result, tc.expected)
 		}
 	}
 }
@@ -110,6 +113,40 @@ func TestResolveVal(t *testing.T) {
 	}
 	if !reflect.DeepEqual(res2, expected2) {
 		t.Errorf("resolveVal ref mismatch: got %+v, want %+v", res2, expected2)
+	}
+
+	// Case 3: Circular Reference detection
+	// User has a circular reference to itself or another entity.
+	// For instance: Pet has Owner, Owner has Pet.
+	// Let's verify that resolveVal doesn't stack overflow.
+	docCircular := map[string]interface{}{
+		"definitions": map[string]interface{}{
+			"Pet": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"owner": map[string]interface{}{
+						"$ref": "#/definitions/Owner",
+					},
+				},
+			},
+			"Owner": map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"pet": map[string]interface{}{
+						"$ref": "#/definitions/Pet",
+					},
+				},
+			},
+		},
+	}
+
+	// This should resolve the top-level ref and return a struct that keeps the circular ref intact,
+	// without throwing stack overflow.
+	valCircular := map[string]interface{}{"$ref": "#/definitions/Pet"}
+	// We want to verify it completes and does not panic
+	resCircular := g.resolveVal(docCircular, valCircular)
+	if resCircular == nil {
+		t.Errorf("resolveVal circular ref returned nil")
 	}
 }
 
@@ -159,7 +196,7 @@ definitions:
 	}
 
 	g := NewGenerator("", "")
-	apiConf := APIConfig{
+	apiConf := config.APIConfig{
 		Name:       "petstore",
 		SwaggerURL: swaggerPath,
 	}
@@ -328,7 +365,7 @@ apis:
 				t.Errorf("go.mod missing correct module name: %s", contentStr)
 			}
 		case "main.go":
-			if !strings.Contains(contentStr, `initDB("root:password@tcp(localhost:3306)/mydb")`) {
+			if !strings.Contains(contentStr, `initDB(dsn)`) || !strings.Contains(contentStr, `dsn = "root:password@tcp(localhost:3306)/mydb"`) {
 				t.Errorf("main.go missing database initialization: %s", contentStr)
 			}
 			if !strings.Contains(contentStr, "registerDBTools(s, db)") {

@@ -4,33 +4,42 @@ import (
 	"bufio"
 	"flag"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
+
+	"mcp_generator/pkg/generator"
+	"mcp_generator/pkg/importer"
 )
 
 func main() {
+	// Configure global structured logging directed to Stderr
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
 	configPath := flag.String("config", "config.yaml", "Path to the configuration YAML file")
 	outputDir := flag.String("output", "./generated-server", "Directory where the MCP server should be generated")
 	importSwagger := flag.String("import-swagger", "", "URL or local filepath of the Swagger/OpenAPI spec to import")
 	flag.Parse()
 
 	if *configPath == "" {
-		fmt.Fprintln(os.Stderr, "Error: --config flag is required")
+		slog.Error("Error: --config flag is required")
 		flag.Usage()
 		os.Exit(1)
 	}
 
 	if *outputDir == "" {
-		fmt.Fprintln(os.Stderr, "Error: --output flag is required")
+		slog.Error("Error: --output flag is required")
 		flag.Usage()
 		os.Exit(1)
 	}
 
 	// Handle swagger import if flag is set
 	if *importSwagger != "" {
-		err := RunSwaggerImporter(*configPath, *importSwagger)
+		imp := importer.NewImporter(os.Stdin, os.Stdout)
+		err := imp.RunSwaggerImporter(*configPath, *importSwagger)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Import failed: %v\n", err)
+			slog.Error("Import failed", "error", err)
 			os.Exit(1)
 		}
 
@@ -45,18 +54,18 @@ func main() {
 	} else {
 		// Verify configuration file exists for standard generation
 		if _, err := os.Stat(*configPath); os.IsNotExist(err) {
-			fmt.Fprintf(os.Stderr, "Error: Configuration file not found at: %s\n", *configPath)
+			slog.Error("Configuration file not found", "path", *configPath)
 			os.Exit(1)
 		}
 	}
 
-	fmt.Printf("Starting code generation...\nConfig: %s\nOutput Directory: %s\n\n", *configPath, *outputDir)
+	slog.Info("Starting code generation", "config", *configPath, "output", *outputDir)
 
-	gen := NewGenerator(*configPath, *outputDir)
+	gen := generator.NewGenerator(*configPath, *outputDir)
 	if err := gen.Generate(); err != nil {
-		fmt.Fprintf(os.Stderr, "Generation failed: %v\n", err)
+		slog.Error("Generation failed", "error", err)
 		os.Exit(1)
 	}
 
-	fmt.Println("\nMCP Server generated successfully!")
+	slog.Info("MCP Server generated successfully!")
 }

@@ -1,15 +1,21 @@
-package main
+package generator
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/template"
+	"time"
+
+	"mcp_generator/pkg/config"
 
 	"gopkg.in/yaml.v3"
 )
@@ -17,13 +23,22 @@ import (
 type Generator struct {
 	ConfigPath string
 	OutputDir  string
+	Logger     *slog.Logger
 }
 
 func NewGenerator(configPath, outputDir string) *Generator {
 	return &Generator{
 		ConfigPath: configPath,
 		OutputDir:  outputDir,
+		Logger:     slog.Default(),
 	}
+}
+
+func capitalize(s string) string {
+	if len(s) == 0 {
+		return ""
+	}
+	return strings.ToUpper(string(s[0])) + s[1:]
 }
 
 func (g *Generator) Generate() error {
@@ -33,17 +48,17 @@ func (g *Generator) Generate() error {
 		return fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	var config Config
-	if err := yaml.Unmarshal(configBytes, &config); err != nil {
+	var cfg config.Config
+	if err := yaml.Unmarshal(configBytes, &cfg); err != nil {
 		return fmt.Errorf("failed to parse config file: %w", err)
 	}
 
 	// 2. Prepare templates data
 	templateData := GeneratorParams{
-		ServerName:    config.Server.Name,
-		ServerVersion: config.Server.Version,
-		HasDatabase:   config.Database.DSN != "",
-		DatabaseDSN:   config.Database.DSN,
+		ServerName:    cfg.Server.Name,
+		ServerVersion: cfg.Server.Version,
+		HasDatabase:   cfg.Database.DSN != "",
+		DatabaseDSN:   cfg.Database.DSN,
 	}
 
 	if templateData.ServerName == "" {
@@ -54,9 +69,9 @@ func (g *Generator) Generate() error {
 	}
 
 	// Populate database queries
-	for _, q := range config.Database.Queries {
+	for _, q := range cfg.Database.Queries {
 		qData := QueryTemplateData{
-			Name:        q.Name,
+			Name:        config.CleanToolName(q.Name),
 			Description: q.Description,
 			SQL:         q.SQL,
 		}
@@ -65,7 +80,7 @@ func (g *Generator) Generate() error {
 			qData.Params = append(qData.Params, ParamTemplateData{
 				Name:        p.Name,
 				Type:        p.Type,
-				TypeTitle:   strings.Title(p.Type),
+				TypeTitle:   capitalize(p.Type),
 				TypeMethod:  typeMethod,
 				Description: p.Description,
 				Required:    p.Required,
@@ -75,9 +90,9 @@ func (g *Generator) Generate() error {
 	}
 
 	// Populate Swagger APIs
-	if len(config.APIs) > 0 {
+	if len(cfg.APIs) > 0 {
 		templateData.HasAPIs = true
-		for _, apiConf := range config.APIs {
+		for _, apiConf := range cfg.APIs {
 			apiData, err := g.parseSwagger(apiConf)
 			if err != nil {
 				return fmt.Errorf("failed to parse swagger for api %s: %w", apiConf.Name, err)
@@ -128,20 +143,22 @@ func (g *Generator) Generate() error {
 	}
 
 	// 4. Run go mod tidy in the output directory to fetch dependencies and compile check
-	fmt.Printf("Generated server code at: %s\nRunning 'go mod tidy' to fetch dependencies...\n", g.OutputDir)
-	cmd := exec.Command("go", "mod", "tidy")
+	g.Logger.Info("Generated server code, running go mod tidy to fetch dependencies", "outputDir", g.OutputDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "mod", "tidy")
 	cmd.Dir = g.OutputDir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: 'go mod tidy' returned an error: %v. You may need to run it manually.\n", err)
+		g.Logger.Warn("go mod tidy returned an error", "error", err)
 	}
 
 	return nil
 }
 
 func (g *Generator) renderTemplate(outputPath, tmplStr string, data interface{}) error {
-	tmpl, err := template.New(outputPath).Parse(tmplStr)
+	tmpl, err := template.New(outputPath).Funcs(template.FuncMap{"quote": strconv.Quote}).Parse(tmplStr)
 	if err != nil {
 		return err
 	}
@@ -155,7 +172,7 @@ func (g *Generator) renderTemplate(outputPath, tmplStr string, data interface{})
 }
 
 // Custom OpenAPI / Swagger Parser
-func (g *Generator) parseSwagger(apiConf APIConfig) (APITemplateData, error) {
+func (g *Generator) parseSwagger(apiConf config.APIConfig) (APITemplateData, error) {
 	apiData := APITemplateData{
 		Name: apiConf.Name,
 	}
@@ -164,7 +181,14 @@ func (g *Generator) parseSwagger(apiConf APIConfig) (APITemplateData, error) {
 	var err error
 
 	if strings.HasPrefix(apiConf.SwaggerURL, "http://") || strings.HasPrefix(apiConf.SwaggerURL, "https://") {
-		resp, err := http.Get(apiConf.SwaggerURL)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, "GET", apiConf.SwaggerURL, nil)
+		if err != nil {
+			return apiData, fmt.Errorf("failed to create http request: %w", err)
+		}
+		client := &http.Client{}
+		resp, err := client.Do(req)
 		if err != nil {
 			return apiData, fmt.Errorf("failed to fetch swagger from URL: %w", err)
 		}
@@ -274,7 +298,7 @@ func (g *Generator) parseSwagger(apiConf APIConfig) (APITemplateData, error) {
 				cleanPath = strings.ReplaceAll(cleanPath, "}", "")
 				toolName = fmt.Sprintf("%s_%s%s", apiConf.Name, method, cleanPath)
 			}
-			toolName = cleanToolName(toolName)
+			toolName = config.CleanToolName(toolName)
 
 			tool := APIToolTemplateData{
 				ToolName:    toolName,
@@ -318,13 +342,26 @@ func (g *Generator) parseSwagger(apiConf APIConfig) (APITemplateData, error) {
 				pData := ParamTemplateData{
 					Name:        pName,
 					Type:        pType,
-					TypeTitle:   strings.Title(pType),
+					TypeTitle:   capitalize(pType),
 					TypeMethod:  mapToGoTypeMethod(pType),
 					Description: pDesc,
 					Required:    pRequired,
 				}
 
-				tool.Params = append(tool.Params, pData)
+				shouldAppendParam := true
+				if pIn == "body" {
+					if schemaVal, ok := pMap["schema"].(map[string]interface{}); ok {
+						resolvedSchema := g.resolveVal(doc, schemaVal)
+						if rsMap, ok := resolvedSchema.(map[string]interface{}); ok {
+							if _, ok := rsMap["properties"].(map[string]interface{}); ok {
+								shouldAppendParam = false
+							}
+						}
+					}
+				}
+				if shouldAppendParam {
+					tool.Params = append(tool.Params, pData)
+				}
 
 				switch pIn {
 				case "path":
@@ -347,7 +384,7 @@ func (g *Generator) parseSwagger(apiConf APIConfig) (APITemplateData, error) {
 									propType, _ := rpMap["type"].(string)
 									propType = mapSwaggerTypeToGo(propType)
 									propDesc, _ := rpMap["description"].(string)
-									
+
 									reqList, _ := rsMap["required"].([]interface{})
 									propRequired := false
 									for _, reqName := range reqList {
@@ -360,7 +397,7 @@ func (g *Generator) parseSwagger(apiConf APIConfig) (APITemplateData, error) {
 									bodyParam := ParamTemplateData{
 										Name:        propName,
 										Type:        propType,
-										TypeTitle:   strings.Title(propType),
+										TypeTitle:   capitalize(propType),
 										TypeMethod:  mapToGoTypeMethod(propType),
 										Description: propDesc,
 										Required:    propRequired,
@@ -413,7 +450,7 @@ func (g *Generator) parseSwagger(apiConf APIConfig) (APITemplateData, error) {
 											bodyParam := ParamTemplateData{
 												Name:        propName,
 												Type:        propType,
-												TypeTitle:   strings.Title(propType),
+												TypeTitle:   capitalize(propType),
 												TypeMethod:  mapToGoTypeMethod(propType),
 												Description: propDesc,
 												Required:    propRequired,
@@ -437,6 +474,10 @@ func (g *Generator) parseSwagger(apiConf APIConfig) (APITemplateData, error) {
 }
 
 func (g *Generator) resolveVal(doc map[string]interface{}, val interface{}) interface{} {
+	return g.resolveValRec(doc, val, make(map[string]bool))
+}
+
+func (g *Generator) resolveValRec(doc map[string]interface{}, val interface{}, visited map[string]bool) interface{} {
 	m, ok := val.(map[string]interface{})
 	if !ok {
 		return val
@@ -447,6 +488,11 @@ func (g *Generator) resolveVal(doc map[string]interface{}, val interface{}) inte
 	}
 
 	if strings.HasPrefix(ref, "#/") {
+		if visited[ref] {
+			return val
+		}
+		visited[ref] = true
+
 		parts := strings.Split(ref[2:], "/")
 		var current interface{} = doc
 		for _, part := range parts {
@@ -456,7 +502,7 @@ func (g *Generator) resolveVal(doc map[string]interface{}, val interface{}) inte
 			}
 			current = mPart[part]
 		}
-		return g.resolveVal(doc, current)
+		return g.resolveValRec(doc, current, visited)
 	}
 
 	return val
@@ -494,23 +540,6 @@ func mapToGoTypeMethod(t string) string {
 	default:
 		return "String"
 	}
-}
-
-func cleanToolName(name string) string {
-	name = strings.ReplaceAll(name, "-", "_")
-	name = strings.ReplaceAll(name, ".", "_")
-	name = strings.ReplaceAll(name, " ", "_")
-	
-	var sb strings.Builder
-	for i, r := range name {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
-			if i == 0 && r >= '0' && r <= '9' {
-				sb.WriteByte('_')
-			}
-			sb.WriteRune(r)
-		}
-	}
-	return sb.String()
 }
 
 type GeneratorParams struct {

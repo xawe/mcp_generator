@@ -16,7 +16,7 @@ func TestRegisterDBTools(t *testing.T) {
 	
 	expectedTools := map[string]bool{
 		{{range .Queries}}
-		"{{.Name}}": true,
+		{{.Name | quote}}: true,
 		{{end}}
 	}
 

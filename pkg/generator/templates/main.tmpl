@@ -1,24 +1,32 @@
 package main
 
 import (
-	"fmt"
 	"log"
+	"log/slog"
 	"os"
 
 	"github.com/mark3labs/mcp-go/server"
 )
 
 func main() {
+	// Inicializar logger estruturado direcionado para Stderr
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
 	// 1. Initialize MCP Server
 	s := server.NewMCPServer(
-		"{{.ServerName}}",
-		"{{.ServerVersion}}",
+		{{.ServerName | quote}},
+		{{.ServerVersion | quote}},
 		server.WithLogging(),
 	)
 
 	// 2. Initialize Database if configured
 	{{if .HasDatabase}}
-	db, err := initDB("{{.DatabaseDSN}}")
+	dsn := os.Getenv("DATABASE_DSN")
+	if dsn == "" {
+		dsn = {{.DatabaseDSN | quote}}
+	}
+	db, err := initDB(dsn)
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
@@ -34,7 +42,7 @@ func main() {
 	{{end}}
 
 	// 4. Start MCP Server using the standard Stdio transport
-	fmt.Fprintln(os.Stderr, "Starting MCP server on stdio...")
+	slog.Info("Starting MCP server on stdio")
 	if err := server.ServeStdio(s); err != nil {
 		log.Fatalf("Server error: %v", err)
 	}

@@ -1,6 +1,7 @@
-package main
+package importer
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"mcp_generator/pkg/config"
 
 	"gopkg.in/yaml.v3"
 )
@@ -134,7 +137,8 @@ server:
 		{Path: "/pets", Method: "POST", Description: "Create pet"},
 	}
 
-	err := updateYAMLConfig(configPath, "petstore", "https://petstore.swagger.io/v2/swagger.json", selectedEndpoints)
+	imp := NewImporter(os.Stdin, os.Stdout)
+	err := imp.updateYAMLConfig(configPath, "petstore", "https://petstore.swagger.io/v2/swagger.json", selectedEndpoints)
 	if err != nil {
 		t.Fatalf("updateYAMLConfig failed: %v", err)
 	}
@@ -145,16 +149,16 @@ server:
 		t.Fatalf("failed to read updated config: %v", err)
 	}
 
-	var config Config
-	if err := yaml.Unmarshal(updatedBytes, &config); err != nil {
+	var cfg config.Config
+	if err := yaml.Unmarshal(updatedBytes, &cfg); err != nil {
 		t.Fatalf("failed to parse updated config: %v", err)
 	}
 
-	if len(config.APIs) != 1 {
-		t.Fatalf("expected 1 API config, got %d", len(config.APIs))
+	if len(cfg.APIs) != 1 {
+		t.Fatalf("expected 1 API config, got %d", len(cfg.APIs))
 	}
 
-	api := config.APIs[0]
+	api := cfg.APIs[0]
 	if api.Name != "petstore" || api.SwaggerURL != "https://petstore.swagger.io/v2/swagger.json" {
 		t.Errorf("unexpected API name/URL: %+v", api)
 	}
@@ -176,7 +180,7 @@ server:
 		{Path: "/pets/{id}", Method: "GET", Description: "Get pet"},
 	}
 
-	err = updateYAMLConfig(configPath, "petstore", "https://petstore.swagger.io/v2/swagger.json", updatedEndpoints)
+	err = imp.updateYAMLConfig(configPath, "petstore", "https://petstore.swagger.io/v2/swagger.json", updatedEndpoints)
 	if err != nil {
 		t.Fatalf("updating existing config failed: %v", err)
 	}
@@ -187,15 +191,15 @@ server:
 		t.Fatalf("failed to read updated config: %v", err)
 	}
 
-	if err := yaml.Unmarshal(updatedBytes, &config); err != nil {
+	if err := yaml.Unmarshal(updatedBytes, &cfg); err != nil {
 		t.Fatalf("failed to parse updated config: %v", err)
 	}
 
-	if len(config.APIs) != 1 {
-		t.Fatalf("expected 1 API config, got %d", len(config.APIs))
+	if len(cfg.APIs) != 1 {
+		t.Fatalf("expected 1 API config, got %d", len(cfg.APIs))
 	}
 
-	api = config.APIs[0]
+	api = cfg.APIs[0]
 	if len(api.IncludePaths) != 2 {
 		t.Errorf("expected 2 paths in include_paths, got %d", len(api.IncludePaths))
 	}
@@ -209,7 +213,8 @@ func TestResolveSwaggerSpecLocal(t *testing.T) {
 		t.Fatalf("failed to write test spec file: %v", err)
 	}
 
-	bytes, resolved, err := resolveSwaggerSpec(filePath)
+	imp := NewImporter(os.Stdin, os.Stdout)
+	bytes, resolved, err := imp.resolveSwaggerSpec(filePath)
 	if err != nil {
 		t.Fatalf("resolveSwaggerSpec failed: %v", err)
 	}
@@ -221,7 +226,7 @@ func TestResolveSwaggerSpecLocal(t *testing.T) {
 	}
 
 	// Non-existent file error case
-	_, _, err = resolveSwaggerSpec(filepath.Join(tmpDir, "non_existent.json"))
+	_, _, err = imp.resolveSwaggerSpec(filepath.Join(tmpDir, "non_existent.json"))
 	if err == nil {
 		t.Error("expected error for non-existent file, got nil")
 	}
@@ -238,8 +243,8 @@ func TestResolveSwaggerSpecURL(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// This should probe and find /swagger.json
-	bytes, resolved, err := resolveSwaggerSpec(server.URL)
+	imp := NewImporter(os.Stdin, os.Stdout)
+	bytes, resolved, err := imp.resolveSwaggerSpec(server.URL)
 	if err != nil {
 		t.Fatalf("resolveSwaggerSpec URL failed: %v", err)
 	}
@@ -252,8 +257,64 @@ func TestResolveSwaggerSpecURL(t *testing.T) {
 	}
 
 	// Try with an invalid URL/unreachable
-	_, _, err = resolveSwaggerSpec("http://localhost:9999/does-not-exist")
+	_, _, err = imp.resolveSwaggerSpec("http://localhost:9999/does-not-exist")
 	if err == nil {
 		t.Error("expected error for unreachable URL, got nil")
+	}
+}
+
+func TestRunSwaggerImporter(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{
+			"swagger": "2.0",
+			"paths": {
+				"/pets": {
+					"get": {
+						"summary": "List pets"
+					}
+				}
+			}
+		}`))
+	}))
+	defer server.Close()
+
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+
+	initialConfig := []byte(`
+server:
+  name: "test-server"
+  version: "0.1.0"
+`)
+	if err := os.WriteFile(configPath, initialConfig, 0644); err != nil {
+		t.Fatalf("failed to write initial config: %v", err)
+	}
+
+	in := strings.NewReader("all\ntestapi\n")
+	var out bytes.Buffer
+
+	imp := NewImporter(in, &out)
+	err := imp.RunSwaggerImporter(configPath, server.URL)
+	if err != nil {
+		t.Fatalf("RunSwaggerImporter failed: %v", err)
+	}
+
+	configBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("failed to read updated config: %v", err)
+	}
+
+	var cfg config.Config
+	if err := yaml.Unmarshal(configBytes, &cfg); err != nil {
+		t.Fatalf("failed to unmarshal updated config: %v", err)
+	}
+
+	if len(cfg.APIs) != 1 {
+		t.Fatalf("expected 1 API config, got %d", len(cfg.APIs))
+	}
+	api := cfg.APIs[0]
+	if api.Name != "testapi" {
+		t.Errorf("expected api name 'testapi', got %q", api.Name)
 	}
 }
