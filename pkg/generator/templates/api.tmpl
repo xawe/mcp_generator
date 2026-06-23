@@ -1,0 +1,191 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+)
+
+// Prevent unused import errors
+var _ = bytes.MinRead
+var _ = json.Marshal
+var _ = strings.Replace
+
+var httpClient = &http.Client{
+	Timeout: 30 * time.Second,
+}
+
+var retryBackoffFactor = time.Second
+
+func registerAPITools(s *server.MCPServer) {
+	{{range .APIs}}
+	{{range .Tools}}
+	// Tool: {{.ToolName}}
+	{{.ToolName}}Tool := mcp.NewTool({{.ToolName | quote}},
+		mcp.WithDescription({{.Description | quote}}),
+		{{range .Params}}
+		mcp.With{{.TypeMethod}}({{.Name | quote}}, {{if .Required}}mcp.Required(), {{end}}mcp.Description({{.Description | quote}})),
+		{{end}}
+	)
+	s.AddTool({{.ToolName}}Tool, handleAPI_{{.ToolName}}())
+	{{end}}
+	{{end}}
+}
+
+{{range $api := .APIs}}
+{{range .Tools}}
+func handleAPI_{{.ToolName}}() server.ToolHandlerFunc {
+	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, _ := request.Params.Arguments.(map[string]interface{})
+		_ = args
+
+		// Base URL
+		baseURL := {{.BaseURL | quote}}
+		pathPattern := {{.Path | quote}}
+		method := {{.Method | quote}}
+
+		// 1. Resolve path parameters
+		{{range .PathParams}}
+		if val, ok := args[{{.Name | quote}}]; ok && val != nil {
+			strVal := fmt.Sprintf("%v", val)
+			pathPattern = strings.Replace(pathPattern, "{{"{"}}{{.Name}}{{"}"}}", url.PathEscape(strVal), -1)
+		} else {
+			return mcp.NewToolResultError(fmt.Sprintf("missing path parameter: %s", {{.Name | quote}})), nil
+		}
+		{{end}}
+
+		reqURL, err := url.Parse(baseURL + pathPattern)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to parse URL: %v", err)), nil
+		}
+
+		// 2. Resolve query parameters
+		queryParams := reqURL.Query()
+		{{range .QueryParams}}
+		if val, ok := args[{{.Name | quote}}]; ok && val != nil {
+			{{if eq .Type "array"}}
+			if slice, ok := val.([]interface{}); ok {
+				for _, item := range slice {
+					queryParams.Add({{.Name | quote}}, fmt.Sprintf("%v", item))
+				}
+			} else {
+				queryParams.Add({{.Name | quote}}, fmt.Sprintf("%v", val))
+			}
+			{{else}}
+			queryParams.Add({{.Name | quote}}, fmt.Sprintf("%v", val))
+			{{end}}
+		} else {
+			{{if .Required}}
+			return mcp.NewToolResultError(fmt.Sprintf("missing required query parameter: %s", {{.Name | quote}})), nil
+			{{end}}
+		}
+		{{end}}
+		reqURL.RawQuery = queryParams.Encode()
+
+		// 3. Resolve request body
+		var bodyReader io.Reader
+		{{if .HasBody}}
+		bodyMap := make(map[string]interface{})
+		{{range .BodyParams}}
+		if val, ok := args[{{.Name | quote}}]; ok && val != nil {
+			bodyMap[{{.Name | quote}}] = val
+		} else if {{.Required}} {
+			return mcp.NewToolResultError(fmt.Sprintf("missing required body parameter: %s", {{.Name | quote}})), nil
+		}
+		{{end}}
+
+		// If the entire body can be sent, or single parameters
+		if len(bodyMap) > 0 {
+			jsonBytes, err := json.Marshal(bodyMap)
+			if err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("failed to marshal request body: %v", err)), nil
+			}
+			bodyReader = bytes.NewReader(jsonBytes)
+		}
+		{{end}}
+
+		// Create request
+		req, err := http.NewRequestWithContext(ctx, method, reqURL.String(), bodyReader)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to create HTTP request: %v", err)), nil
+		}
+
+		// Set content type if body is present
+		if bodyReader != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+
+		// Injeção de autenticação (Bearer Token) a partir de variáveis de ambiente
+		apiKeyEnvName := strings.ReplaceAll(strings.ToUpper({{$api.Name | quote}}), "-", "_") + "_API_KEY"
+		if apiKey := os.Getenv(apiKeyEnvName); apiKey != "" {
+			req.Header.Set("Authorization", "Bearer " + apiKey)
+		}
+
+		slog.Info("Calling external API", 
+			"tool", {{.ToolName | quote}}, 
+			"method", method, 
+			"url", reqURL.String(),
+		)
+
+		// Execute request with up to 3 retries and basic linear backoff
+		var resp *http.Response
+		var reqErr error
+		for attempt := 1; attempt <= 3; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("context cancelled: %v", err)), nil
+			}
+			if attempt > 1 && req.GetBody != nil {
+				req.Body, _ = req.GetBody()
+			}
+			resp, reqErr = httpClient.Do(req)
+			if reqErr == nil {
+				if resp.StatusCode < 500 {
+					break
+				}
+				// Close the body of the 5xx response before retrying
+				resp.Body.Close()
+				reqErr = fmt.Errorf("HTTP status %d", resp.StatusCode)
+			}
+			
+			// Log de falha temporária via slog
+			slog.Warn("Temporary API request failure", "attempt", attempt, "tool", {{.ToolName | quote}}, "error", reqErr)
+			
+			if attempt < 3 {
+				select {
+				case <-ctx.Done():
+					return mcp.NewToolResultError(fmt.Sprintf("context cancelled: %v", ctx.Err())), nil
+				case <-time.After(time.Duration(attempt) * retryBackoffFactor):
+				}
+			}
+		}
+		if reqErr != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("API request failed after 3 attempts: %v", reqErr)), nil
+		}
+		defer resp.Body.Close()
+
+		respBytes, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("failed to read API response: %v", err)), nil
+		}
+
+		respText := string(respBytes)
+		if resp.StatusCode >= 400 {
+			return mcp.NewToolResultError(fmt.Sprintf("API returned status %d: %s", resp.StatusCode, respText)), nil
+		}
+
+		return mcp.NewToolResultText(respText), nil
+	}
+}
+{{end}}
+{{end}}

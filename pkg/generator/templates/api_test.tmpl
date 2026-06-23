@@ -1,0 +1,232 @@
+package main
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+)
+
+type mockTransport struct {
+	roundTripFunc func(req *http.Request) (*http.Response, error)
+}
+
+func (m *mockTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return m.roundTripFunc(req)
+}
+
+func TestRegisterAPITools(t *testing.T) {
+	s := server.NewMCPServer("test-api-server", "1.0.0")
+	registerAPITools(s)
+
+	tools := s.ListTools()
+	expectedTools := map[string]bool{
+		{{range .APIs}}
+		{{range .Tools}}
+		{{.ToolName | quote}}: true,
+		{{end}}
+		{{end}}
+	}
+
+	if len(tools) != len(expectedTools) {
+		t.Errorf("expected %d tools registered, got %d", len(expectedTools), len(tools))
+	}
+
+	for _, tool := range tools {
+		if !expectedTools[tool.Tool.Name] {
+			t.Errorf("unexpected tool registered: %s", tool.Tool.Name)
+		}
+	}
+}
+
+{{range $api := .APIs}}
+{{range .Tools}}
+func TestHandleAPI_{{.ToolName}}(t *testing.T) {
+	// Mock the HTTP client transport
+	oldTransport := httpClient.Transport
+	defer func() { httpClient.Transport = oldTransport }()
+
+	var capturedReq *http.Request
+	httpClient.Transport = &mockTransport{
+		roundTripFunc: func(req *http.Request) (*http.Response, error) {
+			capturedReq = req
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"message": "success"}`)),
+			}, nil
+		},
+	}
+
+	handler := handleAPI_{{.ToolName}}()
+	req := mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: {{.ToolName | quote}},
+			Arguments: map[string]any{
+				{{range .Params}}
+				{{if .Required}}
+				{{if eq .Type "integer"}}"{{.Name}}": 123,
+				{{else if eq .Type "number"}}"{{.Name}}": 12.34,
+				{{else if eq .Type "boolean"}}"{{.Name}}": true,
+				{{else if eq .Type "array"}}"{{.Name}}": []any{"test"},
+				{{else if eq .Type "object"}}"{{.Name}}": map[string]any{"key": "value"},
+				{{else}}"{{.Name}}": "test_val",
+				{{end}}
+				{{end}}
+				{{end}}
+			},
+		},
+	}
+
+	res, err := handler(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handler failed: %v", err)
+	}
+
+	if res.IsError {
+		t.Fatalf("handler returned tool error: %+v", res.Content)
+	}
+
+	if capturedReq == nil {
+		t.Fatal("expected HTTP request to be captured, but it was nil")
+	}
+
+	if capturedReq.Method != {{.Method | quote}} {
+		t.Errorf("expected method %q, got %q", {{.Method | quote}}, capturedReq.Method)
+	}
+
+	if !strings.Contains(capturedReq.URL.Path, {{.Path | quote}}) && !strings.Contains({{.Path | quote}}, "{") {
+		t.Errorf("expected URL path to contain %q, got %q", {{.Path | quote}}, capturedReq.URL.Path)
+	}
+}
+
+func TestHandleAPI_{{.ToolName}}_Auth(t *testing.T) {
+	// Mock the HTTP client transport
+	oldTransport := httpClient.Transport
+	defer func() { httpClient.Transport = oldTransport }()
+
+	var capturedReq *http.Request
+	httpClient.Transport = &mockTransport{
+		roundTripFunc: func(req *http.Request) (*http.Response, error) {
+			capturedReq = req
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"message": "success"}`)),
+			}, nil
+		},
+	}
+
+	apiKeyEnvName := strings.ReplaceAll(strings.ToUpper({{$api.Name | quote}}), "-", "_") + "_API_KEY"
+	t.Setenv(apiKeyEnvName, "test_secret_token_123")
+
+	handler := handleAPI_{{.ToolName}}()
+	req := mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: {{.ToolName | quote}},
+			Arguments: map[string]any{
+				{{range .Params}}
+				{{if .Required}}
+				{{if eq .Type "integer"}}"{{.Name}}": 123,
+				{{else if eq .Type "number"}}"{{.Name}}": 12.34,
+				{{else if eq .Type "boolean"}}"{{.Name}}": true,
+				{{else if eq .Type "array"}}"{{.Name}}": []any{"test"},
+				{{else if eq .Type "object"}}"{{.Name}}": map[string]any{"key": "value"},
+				{{else}}"{{.Name}}": "test_val",
+				{{end}}
+				{{end}}
+				{{end}}
+			},
+		},
+	}
+
+	res, err := handler(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handler failed: %v", err)
+	}
+
+	if res.IsError {
+		t.Fatalf("handler returned tool error: %+v", res.Content)
+	}
+
+	if capturedReq == nil {
+		t.Fatal("expected HTTP request to be captured, but it was nil")
+	}
+
+	authHeader := capturedReq.Header.Get("Authorization")
+	expectedAuth := "Bearer test_secret_token_123"
+	if authHeader != expectedAuth {
+		t.Errorf("expected Authorization header %q, got %q", expectedAuth, authHeader)
+	}
+}
+
+func TestHandleAPI_{{.ToolName}}_Retry(t *testing.T) {
+	// Mock the HTTP client transport
+	oldTransport := httpClient.Transport
+	defer func() { httpClient.Transport = oldTransport }()
+
+	// Speed up tests by setting retry backoff factor to 0
+	oldBackoffFactor := retryBackoffFactor
+	retryBackoffFactor = 0
+	defer func() { retryBackoffFactor = oldBackoffFactor }()
+
+	attempts := 0
+	httpClient.Transport = &mockTransport{
+		roundTripFunc: func(req *http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				// Fail on first attempt with 500 Internal Server Error
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"error": "temporary error"}`)),
+				}, nil
+			}
+			// Succeed on subsequent attempts
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"message": "success"}`)),
+			}, nil
+		},
+	}
+
+	handler := handleAPI_{{.ToolName}}()
+	req := mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: {{.ToolName | quote}},
+			Arguments: map[string]any{
+				{{range .Params}}
+				{{if .Required}}
+				{{if eq .Type "integer"}}"{{.Name}}": 123,
+				{{else if eq .Type "number"}}"{{.Name}}": 12.34,
+				{{else if eq .Type "boolean"}}"{{.Name}}": true,
+				{{else if eq .Type "array"}}"{{.Name}}": []any{"test"},
+				{{else if eq .Type "object"}}"{{.Name}}": map[string]any{"key": "value"},
+				{{else}}"{{.Name}}": "test_val",
+				{{end}}
+				{{end}}
+				{{end}}
+			},
+		},
+	}
+
+	res, err := handler(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handler failed: %v", err)
+	}
+
+	if res.IsError {
+		t.Fatalf("handler returned tool error: %+v", res.Content)
+	}
+
+	if attempts != 2 {
+		t.Errorf("expected 2 attempts, but got %d", attempts)
+	}
+}
+{{end}}
+{{end}}
